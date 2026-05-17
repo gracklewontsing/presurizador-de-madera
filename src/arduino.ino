@@ -48,18 +48,44 @@ byte checkmark[8] = {
     B01000,
     B00000,
     B00000};
+byte downArrow[8] = {
+    0b00100, //   *
+    0b00100, //   *
+    0b00100, //   *
+    0b00100, //   *
+    0b10101, // * * *
+    0b01110, //  ***
+    0b00100  //   *
+};
+byte upArrow[8] = {
+    B00100, //   *
+    B01110, //  ***
+    B10101, // * * *
+    B00100, //   *
+    B00100, //   *
+    B00100, //   *
+    B00100  //   *
+};
 
 Keypad keypad = Keypad(makeKeymap(keys), rowPins, colPins, ROWS, COLS);
 
 String inputString = "";
-long totalSeconds = 0;
-bool timerRunning = false;
+long totalPressureTime = 0; // Conteo de tiempo total que la madera ha estado bajo presión entre 140 y 160 psi
+bool isEngineOn = false; // bool para saber si el motor se encuentra encendido o apagado
+bool pressureThresholdReached = false; // si se llegó al umbral de presión establecido por el usuario
+bool intermittentEngineStart = true; // si el motor debe apagarse y prenderse intermitentemente 
+bool startCountDown = false; // bool de uitlidad separado de ThresholdReached para condiciones que necesiten seguir corriendo despues de llegar al umbral
+bool cycleTimers = false; // bool de utilidad para alternar displays de temporizadores y cronometros
+int updateTime(int time, bool countingDown = true); // función prototipo. hay que ignorar el mensaje de error, el programa no quiere correr sin esta declaracion.
+int engineRunningTime;
+int pressureRunningTime = 0;
+int pressureDisplayTime;
+int displayCycleTimer = 0;
 
 void setup() {
   Serial.begin(baudRate);  //initializes serial communication at set baud rate bits per second
   lcd.init();              //initializes the LCD screence:
   lcd.backlight();
-  showIdleMessage();
   pinMode(PIN_RELAY_1, OUTPUT);
   pinMode(PIN_RELAY_2, OUTPUT);
   pinMode(PIN_RELAY_3, OUTPUT);
@@ -67,129 +93,158 @@ void setup() {
   digitalWrite(PIN_RELAY_2, HIGH);
   digitalWrite(PIN_RELAY_3, LOW);
   lcd.createChar(10, checkmark);  // Crea el carácter personalizado en la posición 10 de la memoria CGRAM del LCD
+  lcd.createChar(11, downArrow);  // Crea el carácter personalizado en la posición 11 de la memoria CGRAM del LCD
+  lcd.createChar(12, upArrow);    // Crea el carácter personalizado en la posición 12 de la memoria CGRAM del LCD
+  showIdleMessage();
+  if (isEngineOn)  {
+    EngineShutdown();
+    isEngineOn = false;
+  }
   pressurization_data = GetData();
+  // pressurization_data.engineTime = 10; //debug
+  // pressureValue = 130; //debug
+  EngineStart();  
+  engineRunningTime = pressurization_data.engineTime;
+  pressureDisplayTime = pressurization_data.time;
+  startCountDown = false;
 }
 
 void loop() {
-  // put your main code here, to run repeatedly:
-  char key = keypad.getKey();
-
-  if (key) {  //lee el keypad
-    if (key >= '0' && key <= '9' && !timerRunning) {
-      inputString += key;
-      lcd.setCursor(0, 1);
-      lcd.print(inputString + " min");
-    } else if (key == '#' && inputString.length() > 0 && !timerRunning) {
-      // Start Timer
-      totalSeconds = inputString.toInt() * 60;
-      timerRunning = true;
-      lcd.clear();
-    } else if (key == '*') {  // reinicia
-      // Reset
-      resetTimer();
-    }
-  }
-
-  if (timerRunning) {
-    runTimer();
-  }
-  pressureValue = analogRead(pressureInput);                                                                   //reads value from input pin and assigns to variable
-  pressureValue = ((pressureValue - pressureZero) * pressuretransducermaxPSI) / (pressureMax - pressureZero);  //conversion equation to convert analog reading to psi
-  // Serial.print(pressureValue, 1);                                                                              //prints value from previous line to serial
-  // Serial.println("psi");                                                                                       //prints label to serial
-  lcd.setCursor(9, 1);                                                                                         //sets cursor to column 0, row 1
-  lcd.print(pressureValue, 1);                                                                                 //prints pressure value to lcd screen, 1 digit on float
-  lcd.print("psi");                                                                                            //prints label after value
-  lcd.print("   ");                                                                                            //to clear the display after large values or negatives
-  //delay(sensorreadDelay); //delay in milliseconds between read values
-}
-
-void runTimer() {
-  if (totalSeconds >= 0) {
-    int displayMin = totalSeconds / 60;
-    int displaySec = totalSeconds % 60;
-    ShowPressureTimer(displaySec, displayMin);
-
-    if (pressureValue >= 160) {
-      ApagarMotor();
-    }
-
-    if (totalSeconds == 0) {
-      ShowData(pressureValue);
-    } else {
-      delay(1000);  // Wait 1 second
-      totalSeconds--;
-    }
-  }
-}
-
-void showIdleMessage() {
   lcd.clear();
+  runTimers(engineRunningTime, pressureRunningTime, pressureDisplayTime);  
+
+  ReadPressure(); //Lee la presión y la guarda en pressureValue
+
+  if (engineRunningTime > 0) {
+    engineRunningTime = updateTime(engineRunningTime);
+  } else {
+    if (intermittentEngineStart) {
+      isEngineOn ? EngineShutdown() : EngineStart(); // Si el motor está encendido, se apaga. Si está apagado, se enciende.
+      engineRunningTime = pressurization_data.engineTime;
+    }
+  }
+
+  if (pressureValue >= pressurization_data.pressure) {
+    startCountDown = true;
+  }
+
+  if (startCountDown && pressureDisplayTime > 0) {
+    pressureDisplayTime = updateTime(pressureDisplayTime);
+  }
+
+  if (pressureValue > 140) {
+    // aqui un detalle: el cronometro se reinicia, y no vuelve a contar hasta que se alcance el umbral de presión nuevamente.
+    // si se desea que el cronometro reinicie y siga corriendo aunque se haya alcanzado el umbral solo una vez, hay que cambiar el condicional a startCountdown envez de pressureThresholdReached
+    if (pressureThresholdReached) {
+      pressureRunningTime = updateTime(pressureRunningTime, false);
+    }    
+  }
+
+  CheckPressure(pressureValue); //Revisa la presión y apaga el motor si se alcanza el umbral. También resetea el cronometro de presión y el de motor para que vuelvan a contar si se vuelve a alcanzar el umbral después de haberlo alcanzado una vez.
+  delay(1000);
+
+  if (startCountDown) {
+    displayCycleTimer += 1000;
+  }
+
+  if (displayCycleTimer >= 3000) { // Actualiza el timer de presión cada 3 segundos para no sobrecargar el display
+    displayCycleTimer = 0;
+    cycleTimers = !cycleTimers; // Alterna entre mostrar el timer de presión y el mensaje de "Subiendo..." cada 5 segundos
+  }
+
+  if (pressureValue <= 140 && pressureThresholdReached) {
+    totalPressureTime += pressureRunningTime;
+    if (totalPressureTime < pressurization_data.time) {
+      pressureRunningTime = 0;      
+      pressureThresholdReached = false;
+      engineRunningTime = pressurization_data.engineTime;
+      if (!isEngineOn) EngineStart();
+      if (!intermittentEngineStart) intermittentEngineStart = true;      
+    } else {
+      setup(); // Si la presión baja de 140 psi después de haber alcanzado el umbral, se reinicia el programa para permitir ingresar nuevos datos.
+    }
+  }
+}
+
+int updateTime (int time, bool countingDown = true) {
+  return countingDown ? (time -= 1 ) : (time += 1); // decrease time by 1 second
+}
+
+void ShowCurrentEngineTimer(String time, bool status, bool thresholdReached = false) {
   lcd.setCursor(0, 0);
-  lcd.print("Minutos bomba:");
+  lcd.print("Bomba:" + time + (status ? " ON " : " OFF"));
+  String pressure = String(pressureValue, 1) + "psi" + " | " + char(thresholdReached ? (char)11 : (char)12);
   lcd.setCursor(0, 1);
-  lcd.print("_");
+  lcd.print(pressure);
 }
 
-void resetTimer() {
-  timerRunning = false;
-  inputString = "";
-  showIdleMessage();
-}
-
-void ShowPressureTimer(int displaySec, int displayMin) {
-
+void ShowPressureTimer(String displayTime, String runningTime, bool thresholdReached = false) {  
+  String pressure = String(pressureValue, 1) + "psi" + " | " + (char)12;
   lcd.setCursor(0, 0);
-  lcd.print("Tiempo restante:");
-  lcd.setCursor(0, 1);
-
-  // Formatting: adds a leading zero if seconds < 10
-  if (displayMin < 10) lcd.print("0");
-  lcd.print(displayMin);
-  lcd.print(":");
-  if (displaySec < 10) lcd.print("0");
-  lcd.print(displaySec);
-  lcd.setCursor(9, 1);          //sets cursor to column 0, row 1
-  lcd.print(pressureValue, 1);  //prints pressure value to lcd screen, 1 digit on float
-  lcd.print("psi");             //prints label after value
-  lcd.print("   ");             //to clear the display after large values or negatives
-                                //lcd.print("          ");
+  lcd.print("Restante: " + displayTime);  
+  if (thresholdReached) {
+    lcd.setCursor(0, 1);
+    lcd.print("Optimo: " + runningTime);
+  } else {
+    lcd.setCursor(0, 1);
+    lcd.print(pressure);
+  }
 }
 
-void ShowData(float pressureValue) {
-  lcd.setCursor(0, 1);
-  lcd.print("APAGANDO");
-  lcd.setCursor(9, 1);          //sets cursor to column 0, row 1
-  lcd.print(pressureValue, 1);  //prints pressure value to lcd screen, 1 digit on float
-  lcd.print("psi");             //prints label after value
-  lcd.print("   ");             //to clear the display after large values or negatives
-  timerRunning = false;
+void runTimers(int engineRunningTime, int pressureRunningTime, int pressureDisplayTime)
+{
+  int engineDisplaySec = engineRunningTime % 60;     // display de segundos (0-59)
+  int engineDisplayMin = engineRunningTime / 60;     // display de minutos (0-X)
+  int pressureDisplaySec = pressureDisplayTime % 60; // display de segundos (0-59)
+  int pressureDisplayMin = pressureDisplayTime / 60; // display de minutos (0-X)
+  int pressureRunningSec = pressureRunningTime % 60; // display de segundos (0-59)
+  int pressureRunningMin = pressureRunningTime / 60; // display de minutos (0-X)
+
+  char engineTimeStr[6];
+  sprintf(engineTimeStr, "%d:%02d", engineDisplayMin, engineDisplaySec);
+
+  char pressureTimeStr[6];
+  sprintf(pressureTimeStr, "%d:%02d", pressureDisplayMin, pressureDisplaySec);
+
+  char runningTimeStr[6];
+  sprintf(runningTimeStr, "%d:%02d", pressureRunningMin, pressureRunningSec);
+
+  if (cycleTimers) {
+    ShowPressureTimer(pressureTimeStr, runningTimeStr, pressureThresholdReached);
+  } else {
+    ShowCurrentEngineTimer(engineTimeStr, isEngineOn, pressureThresholdReached);    
+  }
 }
 
-void PrenderMotor() {
+void EngineStart() {
   digitalWrite(PIN_RELAY_1, LOW);
   digitalWrite(PIN_RELAY_2, LOW);
   digitalWrite(PIN_RELAY_3, HIGH);
   delay(250);
   digitalWrite(PIN_RELAY_2, HIGH);
   digitalWrite(PIN_RELAY_3, LOW);
+  isEngineOn = true;
 }
 
-void ApagarMotor() {
+void EngineShutdown() {
   digitalWrite(PIN_RELAY_1, HIGH);
   digitalWrite(PIN_RELAY_2, HIGH);
   digitalWrite(PIN_RELAY_3, LOW);
   delay(250);
   digitalWrite(PIN_RELAY_2, LOW);
   digitalWrite(PIN_RELAY_3, HIGH);
+  isEngineOn = false;
 }
 
-void ConteoPresion(float pressureValue) {
-
+void CheckPressure(float pressureValue) {
+  if (pressureValue >= pressurization_data.pressure) {
+    pressureThresholdReached = true;
+    EngineShutdown();
+    intermittentEngineStart = false;
+  }
 }
 
-
-PressurizationData GetData() {
+PressurizationData GetData() {  
   PressurizationData data;
 
   float pressure_parse = 0;
@@ -210,7 +265,7 @@ PressurizationData GetData() {
   }
   data.time = time_parse;
 
-  Serial.print("Tiempo presurizacion: ");
+  Serial.print("Tiempo presion: ");
   Serial.print(data.time);
 
   int engine_time_parse = 0;
@@ -220,7 +275,7 @@ PressurizationData GetData() {
   }
   data.engineTime = engine_time_parse;
 
-  Serial.print("Tiempo de encendido: ");
+  Serial.print("Tiempo de motor: ");
   Serial.print(data.engineTime);
   return data;
 }
@@ -231,7 +286,7 @@ float GetPressure() {
   lcd.print("Presion final: ");
   inputString = GetInput("psi");
 
-  if (inputString.toFloat() > 160 || inputString.toFloat() < 140) {
+  if (inputString.toFloat() > 160 || inputString.toFloat() <= 140) {
     inputString = "";
     lcd.setCursor(0, 1);
     lcd.print("SOLO 140-160 PSI");
@@ -250,7 +305,7 @@ float GetPressure() {
 
 int GetTime() {
   lcd.setCursor(0, 0);
-  lcd.print("Tiempo presurizacion: ");
+  lcd.print("Tiempo presion: ");
   inputString = GetInput("min");
   
   if (inputString.toInt() > 15 || inputString.toInt() < 1) {
@@ -272,7 +327,7 @@ int GetTime() {
 
 int GetEngineTime() {
   lcd.setCursor(0, 0);
-  lcd.print("Tiempo de encendido: ");
+  lcd.print("Tiempo de motor: ");
   inputString = GetInput("min");
 
   if (inputString.toInt() > 4 || inputString.toInt() < 3) {
@@ -311,4 +366,43 @@ String GetInput(String valueType) {
     }
   }
   return inputString;
+}
+
+void showIdleMessage() {
+  long timeCount = 0; // Conteo sin usar delay
+  bool showFirstMessage = true;
+  while (keypad.getKey() != 'A') {    
+    if (timeCount >= 300000) {
+      timeCount = 0;
+    }
+    if (timeCount == 0) { // Cambia de mensaje
+      if (showFirstMessage) {
+        lcd.clear();
+        lcd.setCursor(0, 0);
+        lcd.print("Presione 'A'");
+        lcd.setCursor(0, 1);
+        lcd.print("para iniciar");
+        showFirstMessage = false;
+      } else {
+        lcd.clear();
+        lcd.setCursor(0, 0);
+        lcd.print("Prev: " + String(pressurization_data.time / 60) + " min");
+        lcd.setCursor(0, 1);
+        lcd.print("Total: " + String(totalPressureTime / 60) + ":" + String(totalPressureTime % 60) + " min");
+        showFirstMessage = true;
+      }
+    }
+    timeCount += 1;
+  }
+  timeCount = 0;
+  lcd.clear();
+}
+
+// Función de prueba para levantar presión
+void ReadPressure() {
+  int value = analogRead(pressureInput);                                                                  // reads value from input pin and assigns to variable
+  pressureValue = ((value - pressureZero) * pressuretransducermaxPSI) / (pressureMax - pressureZero); // conversion equation to convert analog reading to psi
+  
+  //debug para simular la presión subiendo y bajando
+  // !pressureThresholdReached ? ( isEngineOn ? pressureValue += 1 : pressureValue -= 0.1) : (pressureValue -= 1); 
 }
